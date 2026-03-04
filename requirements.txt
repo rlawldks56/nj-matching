@@ -1,0 +1,5 @@
+# 웹 앱 (Streamlit)
+streamlit>=1.28.0
+
+# Firebase (실제 DB 연결 시)
+firebase-admin>=6.4.0

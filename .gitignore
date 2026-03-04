@@ -1,0 +1,53 @@
+# Firebase 설정 파일 (민감한 정보 포함)
+firebase_config.json
+firebase_config.json.json
+*.firebase-adminsdk-*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# 가상 환경
+venv/
+env/
+ENV/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 로그 파일
+*.log
+
+# 환경 변수
+.env
+.env.local
+
+# 테스트 데이터 (실제 데이터가 들어갈 수 있음)
+test_data.json
