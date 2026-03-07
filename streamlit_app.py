@@ -6,9 +6,11 @@
 
 import streamlit as st
 import random
+import uuid
 from datetime import datetime
 import sys
 import os
+from urllib.parse import quote
 
 # 프로젝트 루트를 path에 추가
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -146,27 +148,24 @@ APP_CSS = """
 HOLA_CSS = APP_CSS
 st.markdown(HOLA_CSS, unsafe_allow_html=True)
 
-# 세션 상태 초기화
-if "page" not in st.session_state:
-    st.session_state.page = "start"
-if "profile_data" not in st.session_state:
-    st.session_state.profile_data = None
-if "mbti_answers" not in st.session_state:
-    st.session_state.mbti_answers = []
-if "mbti_step" not in st.session_state:
-    st.session_state.mbti_step = 0
-# 저장된 로그인 정보
-if "saved_login_name" not in st.session_state:
-    st.session_state.saved_login_name = ""
-if "saved_login_nickname" not in st.session_state:
-    st.session_state.saved_login_nickname = ""
-if "saved_login_insta" not in st.session_state:
-    st.session_state.saved_login_insta = "@"
-# 채팅 캐시 (로딩 최소화): 상대별 메시지·상대 정보
-if "chat_messages_cache" not in st.session_state:
-    st.session_state.chat_messages_cache = {}
-if "chat_other_cache" not in st.session_state:
-    st.session_state.chat_other_cache = {}
+# 세션 상태 초기화 (한 번만)
+_defaults = {
+    "page": "start",
+    "profile_data": None,
+    "mbti_answers": [],
+    "mbti_step": 0,
+    "saved_login_name": "",
+    "saved_login_nickname": "",
+    "saved_login_insta": "@",
+    "saved_login_email": "",
+    "chat_messages_cache": {},
+    "chat_other_cache": {},
+    "delete_friend_confirm": None,
+    "show_report_form": False,
+}
+for k, v in _defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 MBTI_QUESTIONS = [
     {"q": "시험이 끝난 후 귀사하였다. 기숙사에 왔을 때 나는?", "a": ["시험도 끝났는데 놀아야지!! 애들 방으로 놀러가야지~~", "애들이랑 노는 것도 좋지만 오늘은 혼자 쉬어야지 침대와 몰아일체!"], "t": ["E", "I"]},
@@ -187,6 +186,37 @@ MBTI_DESC = {
 
 def firebase():
     return _fm
+
+# ---------- 캐시: 같은 세션 내 반복 호출 감소 ----------
+def _get_cached_users():
+    """세션 캐시된 사용자 목록 (없으면 조회 후 저장). 무효화는 _invalidate_caches() 호출 시."""
+    if not firebase():
+        return {}
+    cache = getattr(st.session_state, "_cache_users", None)
+    if cache is not None:
+        return cache
+    users = firebase().get_all_users()
+    st.session_state._cache_users = {u.get("user_id"): u for u in users}
+    return st.session_state._cache_users
+
+def _get_cached_matchings(user_id):
+    """해당 user_id의 매칭 목록 캐시."""
+    if not firebase() or not user_id:
+        return []
+    cache = getattr(st.session_state, "_cache_matchings", None)
+    uid = getattr(st.session_state, "_cache_matchings_uid", None)
+    if cache is not None and uid == user_id:
+        return cache
+    matchings = firebase().get_matchings_for_user(user_id)
+    st.session_state._cache_matchings = matchings
+    st.session_state._cache_matchings_uid = user_id
+    return matchings
+
+def _invalidate_caches():
+    """매칭/사용자 변경 시 캐시 무효화 (수락·거절·삭제·요청 전송 등)."""
+    for key in ("_cache_users", "_cache_matchings", "_cache_matchings_uid"):
+        if key in st.session_state:
+            del st.session_state[key]
 
 # ---------- 보안: XSS·URL 인젝션 방지 ----------
 def _escape_html(text, max_len=200):
@@ -252,15 +282,20 @@ def render_login_options():
             st.rerun()
 
 def render_login():
-    render_hola_header("로그인", "이름·별명·인스타로 로그인")
+    render_hola_header("로그인", "학교 계정 이메일·이름·인스타로 로그인")
     
+    st.info("📧 **학교에서 부여한 구글 이메일**(예: neungju@h.jne.go.kr) 계정으로 이용하실 수 있습니다. 이름·별명·인스타는 가입 시 입력한 정보와 **동일하게** 입력해 주세요.")
+    st.warning("⚠️ **주의**: 이메일·이름·인스타가 일치하지 않으면 **관리자에 의해 계정이 자동 삭제**될 수 있습니다.")
+    
+    saved_email = st.session_state.get("saved_login_email", "")
     saved_name = st.session_state.get("saved_login_name", "")
     saved_nickname = st.session_state.get("saved_login_nickname", "")
     saved_insta = st.session_state.get("saved_login_insta", "@")
     
-    if saved_name or saved_nickname or (saved_insta and saved_insta != "@"):
+    if saved_email or saved_name or saved_nickname or (saved_insta and saved_insta != "@"):
         st.info("💾 저장된 로그인 정보를 불러왔습니다. 수정하거나 그대로 사용하세요.")
     
+    email = st.text_input("이메일 (학교 구글 계정)", placeholder="예: neungju@h.jne.go.kr", value=saved_email)
     name = st.text_input("이름", placeholder="본인 이름", value=saved_name)
     nickname = st.text_input("별명", placeholder="기존 별명", value=saved_nickname)
     insta = st.text_input("인스타그램 아이디", placeholder="@아이디", value=saved_insta if saved_insta else "@")
@@ -271,31 +306,42 @@ def render_login():
     col1, col2 = st.columns(2)
     with col1:
         if st.button("로그인", type="primary", use_container_width=True):
-            if not (name and nickname and insta and insta != "@"):
-                st.error("이름, 별명, 인스타 아이디를 모두 입력해주세요.")
+            if not (email and name and nickname and insta and insta != "@"):
+                st.error("이메일, 이름, 별명, 인스타 아이디를 모두 입력해주세요.")
             else:
                 fb = firebase()
                 if not fb:
                     st.error("데이터베이스 연결이 없습니다.")
                 else:
-                    users = fb.get_all_users()
-                    insta_clean = insta.replace("@", "").lower()
-                    match = next((u for u in users if (u.get("nickname") or "").lower() == nickname.lower() and (u.get("instagram") or "").lower() == insta_clean and (u.get("name") or "").lower() == name.lower()), None)
-                    if match:
-                        st.session_state.saved_login_name = name
-                        st.session_state.saved_login_nickname = nickname
-                        st.session_state.saved_login_insta = insta
-                        st.session_state.profile_data = {
-                            "user_id": match.get("user_id"), "nickname": match.get("nickname"), "instagram": match.get("instagram", ""),
-                            "grade": match.get("grade"), "gender": match.get("gender"), "mbti": match.get("mbti"), "name": match.get("name")
-                        }
-                        st.session_state.page = "home"
-                        st.success("로그인되었습니다!")
-                        st.rerun()
+                    if fb.is_email_banned(email.strip()):
+                        st.error("정지된 계정입니다. 이용이 제한됩니다.")
                     else:
-                        st.error("일치하는 프로필이 없습니다.")
+                        users_dict = _get_cached_users()
+                        users_list = list(users_dict.values())
+                        insta_clean = insta.replace("@", "").lower()
+                        email_clean = email.strip().lower()
+                        match = next((u for u in users_list if (u.get("email") or "").lower().strip() == email_clean and (u.get("nickname") or "").lower() == nickname.lower() and (u.get("instagram") or "").lower() == insta_clean and (u.get("name") or "").lower() == name.lower()), None)
+                        if match:
+                            uid = match.get("user_id")
+                            if hasattr(fb, "update_last_active") and uid:
+                                fb.update_last_active(uid)
+                            st.session_state.saved_login_email = email.strip()
+                            st.session_state.saved_login_name = name
+                            st.session_state.saved_login_nickname = nickname
+                            st.session_state.saved_login_insta = insta
+                            st.session_state.profile_data = {
+                                "user_id": match.get("user_id"), "email": match.get("email"), "nickname": match.get("nickname"), "instagram": match.get("instagram", ""),
+                                "grade": match.get("grade"), "gender": match.get("gender"), "mbti": match.get("mbti"), "name": match.get("name")
+                            }
+                            _invalidate_caches()
+                            st.session_state.page = "home"
+                            st.success("로그인되었습니다!")
+                            st.rerun()
+                        else:
+                            st.error("이메일·이름·별명·인스타가 일치하는 프로필이 없습니다. 일치하지 않으면 계정이 삭제될 수 있다는 점을 유의해 주세요.")
     with col2:
         if st.button("💾 저장된 정보 삭제", use_container_width=True):
+            st.session_state.saved_login_email = ""
             st.session_state.saved_login_name = ""
             st.session_state.saved_login_nickname = ""
             st.session_state.saved_login_insta = "@"
@@ -325,10 +371,20 @@ def render_privacy():
         st.session_state.page = "login_options"
         st.rerun()
 
+def _is_allowed_email(email):
+    """가입 허용 이메일인지 (학교 도메인 등)"""
+    try:
+        from config import ALLOWED_EMAIL_SUFFIXES
+        e = (email or "").strip().lower()
+        return any(e.endswith(s.lower()) for s in ALLOWED_EMAIL_SUFFIXES)
+    except Exception:
+        return True  # 설정 없으면 허용
+
 def render_signup():
-    render_hola_header("프로필 입력", "새 계정 만들기")
+    render_hola_header("프로필 입력", "새 계정 만들기 (학교 구글 계정 이메일 사용)")
     gender = st.radio("성별", ["남자", "여자"], horizontal=True)
     grade = st.radio("학년", ["1학년", "2학년", "3학년"], horizontal=True)
+    email = st.text_input("이메일 (학교 구글 계정)", placeholder="예: neungju@h.jne.go.kr")
     name = st.text_input("이름", placeholder="본인 이름")
     nickname = st.text_input("별명", placeholder="별명")
     insta = st.text_input("인스타그램 아이디", placeholder="@아이디", value="@")
@@ -341,14 +397,20 @@ def render_signup():
         else:
             st.success("사용 가능한 별명입니다.")
     if st.button("다음 (MBTI 테스트)", type="primary", use_container_width=True):
-        if not (name and nickname and insta and insta != "@"):
-            st.error("이름, 별명, 인스타 아이디를 모두 입력해주세요.")
+        if not (email and name and nickname and insta and insta != "@"):
+            st.error("이메일, 이름, 별명, 인스타 아이디를 모두 입력해주세요.")
         else:
-            st.session_state.temp_profile = {"gender": gender, "grade": grade, "name": name, "nickname": nickname, "instagram": insta}
-            st.session_state.mbti_answers = []
-            st.session_state.mbti_step = 0
-            st.session_state.page = "mbti"
-            st.rerun()
+            fb = firebase()
+            if fb and fb.is_email_banned(email.strip()):
+                st.error("해당 이메일은 이용이 정지된 계정입니다. 더 이상 가입할 수 없습니다.")
+            elif not _is_allowed_email(email):
+                st.error("가입 가능한 이메일이 아닙니다. 학교 구글 계정(@h.jne.go.kr 등)을 사용해 주세요.")
+            else:
+                st.session_state.temp_profile = {"gender": gender, "grade": grade, "email": email.strip(), "name": name, "nickname": nickname, "instagram": insta}
+                st.session_state.mbti_answers = []
+                st.session_state.mbti_step = 0
+                st.session_state.page = "mbti"
+                st.rerun()
     if st.button("← 뒤로"):
         st.session_state.page = "privacy"
         st.rerun()
@@ -368,12 +430,14 @@ def render_mbti():
             if fb:
                 pd = {
                     "gender": tp["gender"], "grade": tp["grade"].replace("학년", ""),
-                    "nickname": tp["nickname"], "instagram": tp["instagram"].replace("@", ""),
+                    "email": (tp.get("email") or "").strip(), "nickname": tp["nickname"], "instagram": tp["instagram"].replace("@", ""),
                     "mbti": mbti, "name": tp["name"], "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
                 uid = fb.save_profile(pd)
                 if uid:
+                    _invalidate_caches()
                     st.session_state.profile_data = {**pd, "user_id": uid, "instagram": pd["instagram"], "grade": pd["grade"]}
+                    st.session_state.saved_login_email = pd.get("email", "")
                     st.session_state.saved_login_name = pd.get("name", "")
                     st.session_state.saved_login_nickname = pd.get("nickname", "")
                     insta_saved = pd.get("instagram", "")
@@ -405,7 +469,7 @@ def render_home():
     notification_count = 0
     if fb:
         try:
-            matchings = fb.get_matchings_for_user(pd.get("user_id"))
+            matchings = _get_cached_matchings(pd.get("user_id"))
             notification_count = len([m for m in matchings if m.get("receiver_id") == pd.get("user_id") and m.get("status") == "pending"])
         except Exception:
             pass
@@ -434,6 +498,16 @@ def render_home():
             st.rerun()
     
     st.markdown("---")
+    # 관리자만 보이는 메뉴
+    try:
+        from config import ADMIN_EMAILS
+        current_email = (pd.get("email") or "").strip().lower()
+        if current_email and current_email in [e.strip().lower() for e in ADMIN_EMAILS]:
+            if st.button("⚙️ 관리자 (신고 검토)", use_container_width=True):
+                st.session_state.page = "admin"
+                st.rerun()
+    except Exception:
+        pass
     if st.button("로그아웃", use_container_width=True):
         st.session_state.profile_data = None
         st.session_state.page = "start"
@@ -456,6 +530,8 @@ def render_matching():
     remaining = max(0, 5 - attempts)
     render_hola_header("친구 찾기", f"남은 횟수 {remaining}회")
     
+    st.caption("⏱ 3개월 이상 활동하지 않은 계정은 랜덤 매칭에서 제외됩니다.")
+    
     if attempts >= 5:
         st.warning("오늘의 매칭 5회를 모두 사용했어요. 자정이 되면 다시 5회로 채워져요.")
     grade_opt = st.selectbox("매칭 학년", ["전체", "1학년", "2학년", "3학년"])
@@ -464,16 +540,20 @@ def render_matching():
         st.session_state.matched_user = None
     
     if st.button("랜덤 매칭 시작", disabled=(attempts >= 5), type="primary", use_container_width=True) and attempts < 5:
-        users = fb.get_all_users()
         target_grade = None if grade_opt == "전체" else int(grade_opt[0])
-        insta_me = (pd.get("instagram") or "").replace("@", "")
-        cand = [u for u in users if u.get("user_id") != uid and (u.get("instagram") or "").replace("@", "") != insta_me]
-        if target_grade is not None:
-            cand = [u for u in cand if str(u.get("grade", "")).replace("학년", "") == str(target_grade)]
+        insta_me = (pd.get("instagram") or "").replace("@", "").lower()
+        cand = fb.get_users_for_matching(uid, target_grade=target_grade, insta_me=insta_me) if hasattr(fb, "get_users_for_matching") else []
+        if not hasattr(fb, "get_users_for_matching"):
+            users_list = list(_get_cached_users().values())
+            cand = [u for u in users_list if u.get("user_id") != uid and (u.get("instagram") or "").replace("@", "").lower() != insta_me]
+            if target_grade is not None:
+                cand = [u for u in cand if str(u.get("grade", "")).replace("학년", "") == str(target_grade)]
         if not cand:
             st.warning("매칭 가능한 친구가 없습니다.")
             st.session_state.matched_user = None
         else:
+            if hasattr(fb, "update_last_active"):
+                fb.update_last_active(uid)
             other = random.choice(cand)
             st.session_state.matched_user = other
             st.rerun()
@@ -492,7 +572,7 @@ def render_matching():
                     "matched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
                 if "matching_id" not in md:
-                    md["matching_id"] = str(__import__("uuid").uuid4())
+                    md["matching_id"] = str(uuid.uuid4())
                 existing = fb.get_matchings_for_user(uid)
                 duplicate = any(
                     (m.get("sender_id") == uid and m.get("receiver_id") == other.get("user_id") and m.get("status") == "pending") or
@@ -504,6 +584,7 @@ def render_matching():
                 else:
                     fb.save_matching(md)
                     fb.increment_matching_attempts(uid, today)
+                    _invalidate_caches()
                     st.success(f"✅ '{other.get('nickname','알 수 없음')}'에게 친구 요청을 보냈습니다!")
                     st.info("💡 상대방은 '나에게 온 알림'에서 확인할 수 있어요.")
                     st.session_state.matched_user = None
@@ -531,7 +612,7 @@ def render_notifications():
     if fb:
         try:
             uid = pd.get("user_id")
-            users = {u.get("user_id"): u for u in fb.get_all_users()}
+            users = _get_cached_users()
 
             if hasattr(fb, "get_rejected_instagram_share_requests"):
                 rejected = fb.get_rejected_instagram_share_requests(uid)
@@ -562,15 +643,14 @@ def render_notifications():
                 if accepted_insta:
                     st.markdown("---")
 
-            matchings = fb.get_matchings_for_user(uid)
+            matchings = _get_cached_matchings(uid)
             recv = [m for m in matchings if m.get("receiver_id") == uid and m.get("status") == "pending"]
             
             if recv:
                 st.success(f"📬 새로운 알림 {len(recv)}개가 있습니다!")
                 for m in recv:
                     matched_time = m.get('matched_at', '')
-                    users_list = fb.get_all_users()
-                    sender = next((u for u in users_list if u.get("user_id") == m.get("sender_id")), {})
+                    sender = users.get(m.get("sender_id"), {})
                     sender_nickname = _escape_html(sender.get("nickname", "알 수 없음"))
                     with st.expander(f"💝 '{sender_nickname}'님의 친구 요청" + (f" ({_escape_html(matched_time)})" if matched_time else "")):
                         st.write(f"**별명**: {sender.get('nickname', '알 수 없음')}")
@@ -582,12 +662,14 @@ def render_notifications():
                                 m["status"] = "accepted"
                                 m["matched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                                 fb.update_matching(m)
+                                _invalidate_caches()
                                 st.success("✅ 수락했습니다! 이제 채팅할 수 있어요.")
                                 st.rerun()
                         with c2:
                             if st.button("❌ 거절", key=f"reject_{m.get('matching_id', '')}", use_container_width=True):
                                 m["status"] = "rejected"
                                 fb.update_matching(m)
+                                _invalidate_caches()
                                 st.info("거절했습니다.")
                                 st.rerun()
             else:
@@ -610,13 +692,39 @@ def render_matched_friends():
     render_hola_header("매칭된 친구", "함께 대화해 보세요")
     
     if fb:
-        matchings = fb.get_matchings_for_user(pd.get("user_id"))
+        matchings = _get_cached_matchings(pd.get("user_id"))
         accepted = [m for m in matchings if m.get("status") == "accepted"]
-        users = {u.get("user_id"): u for u in fb.get_all_users()}
+        users = _get_cached_users()
         for m in accepted:
             oid = m.get("receiver_id") if m.get("sender_id") == pd.get("user_id") else m.get("sender_id")
             u = users.get(oid, {})
-            st.write(f"💝 **{_escape_html(u.get('nickname',''))}** | {_escape_html(u.get('grade',''))}학년 | {_escape_html(u.get('mbti',''))}")
+            nick = _escape_html(u.get('nickname',''))
+            c1, c2 = st.columns([3, 1])
+            with c1:
+                st.write(f"💝 **{nick}** | {_escape_html(u.get('grade',''))}학년 | {_escape_html(u.get('mbti',''))}")
+            with c2:
+                if st.button("🗑 삭제", key=f"delfriend_{oid}", use_container_width=True):
+                    st.session_state.delete_friend_confirm = oid
+                    st.rerun()
+            if st.session_state.get("delete_friend_confirm") == oid:
+                st.warning("⚠️ **삭제 시** 해당 친구와의 **채팅 목록·프로필 노출이 제거**되며, 다시 매칭하지 않으면 대화 내역을 볼 수 없습니다. 삭제하시겠습니까?")
+                d1, d2 = st.columns(2)
+                with d1:
+                    if st.button("예, 삭제합니다", key=f"del_yes_{oid}", type="primary"):
+                        m["status"] = "deleted"
+                        fb.update_matching(m)
+                        _invalidate_caches()
+                        if oid in st.session_state.get("chat_messages_cache", {}):
+                            del st.session_state.chat_messages_cache[oid]
+                        if oid in st.session_state.get("chat_other_cache", {}):
+                            del st.session_state.chat_other_cache[oid]
+                        st.session_state.delete_friend_confirm = None
+                        st.success("삭제되었습니다.")
+                        st.rerun()
+                with d2:
+                    if st.button("취소", key=f"del_no_{oid}"):
+                        st.session_state.delete_friend_confirm = None
+                        st.rerun()
         if not accepted:
             st.info("아직 매칭된 친구가 없어요. 친구 찾기에서 인연을 찾아보세요.")
     if st.button("← 홈으로"):
@@ -631,9 +739,9 @@ def render_chat_list():
     render_hola_header("채팅 목록", "매칭된 친구와 대화하세요")
     
     if fb:
-        matchings = fb.get_matchings_for_user(pd.get("user_id"))
+        matchings = _get_cached_matchings(pd.get("user_id"))
         accepted = [m for m in matchings if m.get("status") == "accepted"]
-        users = {u.get("user_id"): u for u in fb.get_all_users()}
+        users = _get_cached_users()
         for m in accepted:
             oid = m.get("receiver_id") if m.get("sender_id") == pd.get("user_id") else m.get("sender_id")
             u = users.get(oid, {})
@@ -660,7 +768,7 @@ def render_chat_room():
         return
     uid = pd.get("user_id")
     # 보안: 수락된 매칭만 채팅 가능 (권한 검증)
-    matchings = fb.get_matchings_for_user(uid)
+    matchings = _get_cached_matchings(uid)
     accepted_with_oid = any(
         m.get("status") == "accepted" and (m.get("sender_id") == oid or m.get("receiver_id") == oid)
         for m in matchings
@@ -674,13 +782,21 @@ def render_chat_room():
 
     # 상대 정보: 캐시 없을 때만 Firebase 조회
     if oid not in cache_other:
-        users = {u.get("user_id"): u for u in fb.get_all_users()}
+        users = _get_cached_users()
         cache_other[oid] = users.get(oid, {})
     other = cache_other[oid]
 
     render_hola_header(f"{other.get('nickname','')}님과의 채팅", "인스타 공유는 버튼으로 요청하세요")
 
-    top_col1, top_col2 = st.columns([1, 3])
+    # 채팅창 규칙 (채팅 시작 전 필독)
+    with st.expander("📌 채팅창 이용 규칙 (필독)", expanded=True):
+        st.markdown("""
+        1. **욕설·성희롱** 등 부적절한 메시지를 사용할 경우 **계정 영구 정지**되며, **새 계정 생성이 불가**합니다.  
+        2. **허위 신고**를 할 경우 **더 이상 이 프로그램에 참여하실 수 없습니다.**  
+        3. 신고 시 **정확한 사유**, **상대방 닉네임**을 기재하고, **채팅방 화면 캡처**를 첨부해 주세요. 관리자 검토 후 조치합니다.
+        """)
+
+    top_col1, top_col2, top_col3 = st.columns([1, 1, 2])
     with top_col1:
         if st.button("📷 인스타 공유", key="insta_share_btn", use_container_width=True):
             if hasattr(fb, "save_instagram_share_request"):
@@ -691,9 +807,52 @@ def render_chat_room():
                     st.info("이미 보낸 요청이 있거나 이미 공유된 상태예요.")
             st.rerun()
     with top_col2:
-        if st.button("← 채팅 목록", key="back_chat_list", use_container_width=True):
+        if st.button("🚩 신고하기", key="report_btn", use_container_width=True):
+            st.session_state.show_report_form = True
+        if st.button("🚪 채팅방 나가기", key="back_chat_list", use_container_width=True):
+            st.session_state.show_report_form = False
             st.session_state.page = "chat_list"
             st.rerun()
+
+    # 신고하기 폼 (상대 닉네임, 사유, 사진 첨부)
+    if st.session_state.get("show_report_form"):
+        with st.container(border=True):
+            st.markdown("**🚩 신고하기**")
+            report_nick = st.text_input("상대방 닉네임", value=other.get("nickname", ""), key="report_nick")
+            report_reason = st.text_area("신고 사유 (정확한 사유를 적어 주세요)", key="report_reason", height=100)
+            report_photo = st.file_uploader("채팅방 캡처 사진 첨부", type=["png", "jpg", "jpeg"], key="report_photo")
+            r1, r2 = st.columns(2)
+            with r1:
+                if st.button("제출", type="primary", key="report_submit"):
+                    if not (report_nick and report_reason.strip()):
+                        st.error("상대방 닉네임과 신고 사유를 입력해 주세요.")
+                    else:
+                        img_b64 = None
+                        if report_photo:
+                            import base64
+                            img_b64 = base64.b64encode(report_photo.read()).decode("utf-8")
+                        if hasattr(fb, "save_report"):
+                            rid = fb.save_report(uid, oid, report_nick.strip(), report_reason.strip(), img_b64)
+                            if rid:
+                                st.success("신고가 접수되었습니다. 검토 후 조치하겠습니다.")
+                                try:
+                                    from config import REPORT_TO_EMAIL
+                                    st.caption(f"관리자 이메일: {REPORT_TO_EMAIL}")
+                                    subject = quote("채팅 신고 접수")
+                                    body = quote(f"상대방 닉네임: {report_nick}\n신고 사유: {report_reason}\n\n(캡처 사진을 첨부해 보내 주세요)")
+                                    st.markdown(f"[📧 관리자에게 이메일 보내기 (캡처 첨부)](mailto:{REPORT_TO_EMAIL}?subject={subject}&body={body})")
+                                except Exception:
+                                    pass
+                                st.session_state.show_report_form = False
+                                st.rerun()
+                            else:
+                                st.error("신고 접수에 실패했습니다.")
+                        else:
+                            st.info("신고 기능이 비활성화되어 있습니다.")
+            with r2:
+                if st.button("취소", key="report_cancel"):
+                    st.session_state.show_report_form = False
+                    st.rerun()
 
     # ----- 수락창 1: 상대가 나에게 인스타 공유를 요청한 경우 (내가 수락/거절) -----
     if hasattr(fb, "get_pending_instagram_share_request"):
@@ -745,10 +904,10 @@ def render_chat_room():
     if oid not in cache_msgs:
         cache_msgs[oid] = list(fb.get_messages(uid, oid)) if hasattr(fb, "get_messages") else []
 
-    # 실시간에 가깝게 최신 메시지 자동 반영 (1초마다)
-    @st.fragment(run_every=1)
+    # 실시간 채팅: 주기적으로 최신 메시지 반영 (2초 간격으로 Firebase 읽기 부하 완화)
+    _CHAT_POLL_SEC = 2
+    @st.fragment(run_every=_CHAT_POLL_SEC)
     def chat_messages_and_input():
-        # 매번(또는 3초마다) Firebase에서 최신 메시지 가져와 캐시 갱신
         if hasattr(fb, "get_messages"):
             st.session_state.chat_messages_cache[oid] = list(fb.get_messages(uid, oid))
         msgs = st.session_state.chat_messages_cache.get(oid, [])
@@ -770,6 +929,102 @@ def render_chat_room():
             # 전송 후 fragment만 리런되어 곧바로 반영됨
 
     chat_messages_and_input()
+
+
+def render_admin():
+    """관리자: 신고 목록 검토 및 계정 처리"""
+    pd = st.session_state.profile_data
+    if not pd:
+        st.session_state.page = "start"
+        st.rerun()
+        return
+    try:
+        from config import ADMIN_EMAILS
+        current_email = (pd.get("email") or "").strip().lower()
+        if not current_email or current_email not in [e.strip().lower() for e in ADMIN_EMAILS]:
+            st.warning("관리자만 접근할 수 있습니다.")
+            if st.button("← 홈으로"):
+                st.session_state.page = "home"
+                st.rerun()
+            return
+    except Exception:
+        st.session_state.page = "home"
+        st.rerun()
+        return
+
+    fb = firebase()
+    render_hola_header("⚙️ 관리자 — 신고 검토", "검토 후 피신고자 또는 신고자 계정을 처리할 수 있습니다.")
+
+    if not hasattr(fb, "get_reports"):
+        st.info("신고 기능이 비활성화되어 있습니다.")
+        if st.button("← 홈으로"):
+            st.session_state.page = "home"
+            st.rerun()
+        return
+
+    reports = fb.get_reports()
+
+    if not reports:
+        st.info("접수된 신고가 없습니다.")
+    else:
+        # 신고 목록에 나오는 reporter_id, reported_user_id 한 번에 조회
+        all_ids = []
+        for r in reports:
+            if r.get("reporter_id"):
+                all_ids.append(r["reporter_id"])
+            if r.get("reported_user_id"):
+                all_ids.append(r["reported_user_id"])
+        profiles_map = fb.get_profiles_batch(all_ids) if hasattr(fb, "get_profiles_batch") else {}
+
+        for r in reports:
+            status = r.get("status", "pending")
+            with st.container(border=True):
+                st.markdown(f"**신고 ID**: `{r.get('report_id', '')}` · **상태**: {status}")
+                st.caption(f"접수 시각: {r.get('created_at', '')}")
+                st.write(f"**피신고자 닉네임**: {_escape_html(r.get('reported_nickname', ''))}")
+                st.write(f"**신고 사유**: {_escape_html(r.get('reason', ''))}")
+                reporter = profiles_map.get(r.get("reporter_id")) or {}
+                reported_user = profiles_map.get(r.get("reported_user_id")) or {}
+                reporter_email = (reporter.get("email") or "").strip()
+                reported_email = (reported_user.get("email") or "").strip()
+                st.write(f"신고자: {_escape_html(reporter.get('nickname', ''))} ({reporter_email or '(이메일 없음)'})")
+                st.write(f"피신고자 이메일: {reported_email or '(이메일 없음)'}")
+                if r.get("image_base64"):
+                    try:
+                        import base64
+                        from io import BytesIO
+                        img_data = base64.b64decode(r["image_base64"])
+                        st.image(BytesIO(img_data), caption="첨부 사진", use_container_width=True)
+                    except Exception:
+                        st.caption("(첨부 사진 로드 실패)")
+                if status == "pending":
+                    c1, c2, c3 = st.columns(3)
+                    with c1:
+                        if st.button("피신고자 영구정지", key=f"ban_{r.get('report_id')}", use_container_width=True):
+                            if reported_email and fb.add_banned_email(reported_email, "신고 검토 후 영구정지"):
+                                fb.update_report_status(r.get("report_id"), "resolved_ban", reported_email)
+                                st.success("피신고자 계정을 영구 정지했습니다.")
+                                st.rerun()
+                            else:
+                                st.error("피신고자 이메일을 찾을 수 없거나 정지 처리에 실패했습니다.")
+                    with c2:
+                        if st.button("허위신고 (신고자 제재)", key=f"false_{r.get('report_id')}", use_container_width=True):
+                            if reporter_email and fb.add_banned_email(reporter_email, "허위 신고"):
+                                fb.update_report_status(r.get("report_id"), "resolved_false")
+                                st.success("신고자를 제재했습니다. 더 이상 참여할 수 없습니다.")
+                                st.rerun()
+                            else:
+                                st.error("신고자 이메일을 찾을 수 없거나 처리에 실패했습니다.")
+                    with c3:
+                        if st.button("무혐의", key=f"dismiss_{r.get('report_id')}", use_container_width=True):
+                            fb.update_report_status(r.get("report_id"), "resolved_dismiss")
+                            st.info("무혐의로 처리했습니다.")
+                            st.rerun()
+
+    if st.button("← 홈으로"):
+        st.session_state.page = "home"
+        st.rerun()
+
 
 def main():
     page = st.session_state.page
@@ -797,6 +1052,8 @@ def main():
         render_chat_list()
     elif page == "chat_room":
         render_chat_room()
+    elif page == "admin":
+        render_admin()
     else:
         st.session_state.page = "start"
         st.rerun()

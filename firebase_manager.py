@@ -1,6 +1,7 @@
 from config import FIREBASE_CONFIG, COLLECTION_NAME, FIREBASE_TEST_MODE, DATABASE_URL
+import base64
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import traceback
@@ -105,6 +106,10 @@ class FirebaseManager:
                     data['messages'] = []
                 if 'instagram_share_requests' not in data:
                     data['instagram_share_requests'] = []
+                if 'reports' not in data:
+                    data['reports'] = []
+                if 'banned_emails' not in data:
+                    data['banned_emails'] = []
                 return data
         except Exception as e:
             print(f"테스트 데이터 파일 로드 실패: {str(e)}")
@@ -115,7 +120,9 @@ class FirebaseManager:
             'matchings': [],
             'matching_attempts': {},
             'messages': [],
-            'instagram_share_requests': []
+            'instagram_share_requests': [],
+            'reports': [],
+            'banned_emails': []
         }
 
     def save_test_data(self):
@@ -143,6 +150,7 @@ class FirebaseManager:
             if self.test_mode:
                 user_id = str(uuid.uuid4())
                 profile_data['user_id'] = user_id
+                profile_data['last_active_at'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 self.test_data['students'].append(profile_data)
                 if not self.save_test_data():
                     print("테스트 데이터 파일 저장 실패 - save_test_data 반환 False")
@@ -157,6 +165,7 @@ class FirebaseManager:
                 user_id = str(uuid.uuid4())
                 doc_ref = self.db.collection('students').document(user_id)
                 profile_data['user_id'] = user_id
+                profile_data['last_active_at'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 
                 print(f"문서 경로: students/{user_id}")
                 doc_ref.set(profile_data)
@@ -169,21 +178,219 @@ class FirebaseManager:
             return None
 
     def get_all_users(self):
-        """모든 사용자 조회"""
+        """모든 사용자 조회 (정지된 이메일 제외)"""
         try:
+            banned = set(e.lower().strip() for e in self.get_banned_emails())
             if self.test_mode:
-                return self.test_data['students']
+                return [u for u in self.test_data['students'] if (u.get('email') or '').lower().strip() not in banned]
             else:
                 users = []
                 docs = self.db.collection('students').stream()
                 for doc in docs:
                     user_data = doc.to_dict()
                     user_data['user_id'] = doc.id
+                    if (user_data.get('email') or '').lower().strip() in banned:
+                        continue
                     users.append(user_data)
                 return users
         except Exception as e:
             print(f"사용자 조회 오류: {str(e)}")
             return []
+
+    def update_last_active(self, user_id):
+        """마지막 활동 시각 갱신 (로그인·채팅 등). 3개월 미활동 시 매칭 제외용."""
+        try:
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if self.test_mode:
+                for u in self.test_data.get('students', []):
+                    if u.get('user_id') == user_id:
+                        u['last_active_at'] = now
+                        return self.save_test_data()
+                return False
+            else:
+                self.db.collection('students').document(user_id).update({'last_active_at': now})
+                return True
+        except Exception as e:
+            print(f"last_active 갱신 오류: {str(e)}")
+            return False
+
+    def get_users_for_matching(self, exclude_user_id, target_grade=None, insta_me=None):
+        """랜덤 매칭용: 3개월 이내 활동한 사용자만 (정지·본인 제외). target_grade: 1,2,3 또는 None."""
+        try:
+            cutoff = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d %H:%M:%S")
+            banned = set(e.lower().strip() for e in self.get_banned_emails())
+            if self.test_mode:
+                users = []
+                for u in self.test_data.get('students', []):
+                    if u.get('user_id') == exclude_user_id:
+                        continue
+                    if (u.get('email') or '').lower().strip() in banned:
+                        continue
+                    la = u.get('last_active_at') or ''
+                    if la and la < cutoff:
+                        continue
+                    if target_grade is not None and str(u.get('grade', '')).replace('학년', '') != str(target_grade):
+                        continue
+                    if insta_me and (u.get('instagram') or '').replace('@', '').lower() == insta_me:
+                        continue
+                    users.append(u)
+                return users
+            else:
+                docs = self.db.collection('students').stream()
+                users = []
+                for doc in docs:
+                    u = doc.to_dict()
+                    u['user_id'] = doc.id
+                    if u['user_id'] == exclude_user_id:
+                        continue
+                    if (u.get('email') or '').lower().strip() in banned:
+                        continue
+                    la = u.get('last_active_at') or ''
+                    if la and la < cutoff:
+                        continue
+                    if target_grade is not None and str(u.get('grade', '')).replace('학년', '') != str(target_grade):
+                        continue
+                    if insta_me and (u.get('instagram') or '').replace('@', '').lower() == insta_me:
+                        continue
+                    users.append(u)
+                return users
+        except Exception as e:
+            print(f"매칭용 사용자 조회 오류: {str(e)}")
+            return []
+
+    def get_banned_emails(self):
+        """정지된 이메일 목록"""
+        try:
+            if self.test_mode:
+                return list(self.test_data.get('banned_emails', []))
+            docs = self.db.collection('banned_emails').stream()
+            return [doc.to_dict().get('email', '') for doc in docs if doc.to_dict().get('email')]
+        except Exception as e:
+            print(f"정지 이메일 조회 오류: {str(e)}")
+            return []
+
+    def is_email_banned(self, email):
+        """이메일 정지 여부"""
+        if not email or not str(email).strip():
+            return False
+        e = str(email).lower().strip()
+        return e in set(b.lower().strip() for b in self.get_banned_emails())
+
+    def add_banned_email(self, email, reason=""):
+        """이메일 영구 정지 추가"""
+        try:
+            if not email or not str(email).strip():
+                return False
+            e = str(email).lower().strip()
+            if self.test_mode:
+                if 'banned_emails' not in self.test_data:
+                    self.test_data['banned_emails'] = []
+                if e not in [x.lower().strip() for x in self.test_data['banned_emails']]:
+                    self.test_data['banned_emails'].append(e)
+                return self.save_test_data()
+            else:
+                self.db.collection('banned_emails').document(e.replace('.', '_')).set({'email': e, 'reason': reason, 'at': datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+                return True
+        except Exception as ex:
+            print(f"정지 추가 오류: {str(ex)}")
+            return False
+
+    def save_report(self, reporter_id, reported_user_id, reported_nickname, reason, image_base64=None):
+        """신고 저장 (사진은 base64 문자열로 저장)"""
+        try:
+            report = {
+                'report_id': str(uuid.uuid4()),
+                'reporter_id': reporter_id,
+                'reported_user_id': reported_user_id,
+                'reported_nickname': reported_nickname or '',
+                'reason': reason or '',
+                'image_base64': image_base64[:500000] if image_base64 else None,  # 크기 제한
+                'status': 'pending',
+                'created_at': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if self.test_mode:
+                self.test_data.setdefault('reports', []).append(report)
+                return self.save_test_data() and report.get('report_id')
+            else:
+                self.db.collection('reports').document(report['report_id']).set(report)
+                return report['report_id']
+        except Exception as e:
+            print(f"신고 저장 오류: {str(e)}")
+            return None
+
+    def get_reports(self, status=None):
+        """신고 목록 (status: pending / resolved_ban / resolved_false / resolved_dismiss)"""
+        try:
+            if self.test_mode:
+                reports = list(self.test_data.get('reports', []))
+                if status:
+                    reports = [r for r in reports if r.get('status') == status]
+                return sorted(reports, key=lambda x: x.get('created_at', ''), reverse=True)
+            else:
+                q = self.db.collection('reports')
+                if status:
+                    q = q.where('status', '==', status)
+                docs = list(q.stream())
+                out = []
+                for doc in docs:
+                    d = doc.to_dict()
+                    d['report_id'] = doc.id
+                    out.append(d)
+                return sorted(out, key=lambda x: x.get('created_at', ''), reverse=True)
+        except Exception as e:
+            print(f"신고 조회 오류: {str(e)}")
+            return []
+
+    def update_report_status(self, report_id, status, banned_email=None):
+        """신고 상태 업데이트 (관리자 처리)"""
+        try:
+            if self.test_mode:
+                for r in self.test_data.get('reports', []):
+                    if r.get('report_id') == report_id:
+                        r['status'] = status
+                        if banned_email:
+                            r['banned_email'] = banned_email
+                        return self.save_test_data()
+                return False
+            else:
+                ref = self.db.collection('reports').document(report_id)
+                data = {'status': status}
+                if banned_email:
+                    data['banned_email'] = banned_email
+                ref.update(data)
+                return True
+        except Exception as e:
+            print(f"신고 상태 업데이트 오류: {str(e)}")
+            return False
+
+    def get_user_by_email(self, email):
+        """이메일로 사용자 조회 (한 명)"""
+        if not email:
+            return None
+        e = str(email).lower().strip()
+        users = self.get_all_users()
+        for u in users:
+            if (u.get('email') or '').lower().strip() == e:
+                return u
+        if self.test_mode:
+            for u in self.test_data.get('students', []):
+                if (u.get('email') or '').lower().strip() == e:
+                    return u
+        return None
+
+    def delete_user_by_id(self, user_id):
+        """회원 삭제 (user_id 기준)"""
+        try:
+            if self.test_mode:
+                before = len(self.test_data['students'])
+                self.test_data['students'] = [s for s in self.test_data['students'] if s.get('user_id') != user_id]
+                return self.save_test_data() if len(self.test_data['students']) < before else True
+            else:
+                self.db.collection('students').document(user_id).delete()
+                return True
+        except Exception as e:
+            print(f"회원 삭제 오류: {str(e)}")
+            return False
 
     def save_matching(self, matching_data):
         """매칭 정보 저장"""
@@ -222,6 +429,7 @@ class FirebaseManager:
                 for doc in list(sent) + list(received):
                     matching_data = doc.to_dict()
                     matching_data['id'] = doc.id
+                    matching_data['matching_id'] = doc.id  # update_matching에서 사용
                     matchings.append(matching_data)
                 return matchings
         except Exception as e:
@@ -265,6 +473,36 @@ class FirebaseManager:
         except Exception as e:
             print(f"프로필 조회 중 오류 발생: {str(e)}")
             raise
+
+    def get_profiles_batch(self, user_ids):
+        """여러 사용자 프로필을 한 번에 조회 (관리자 등). 반환: dict user_id -> profile"""
+        if not user_ids:
+            return {}
+        seen = set(user_ids)
+        user_ids = list(seen)
+        try:
+            if self.test_mode:
+                out = {}
+                for uid in user_ids:
+                    p = self.get_profile(uid)
+                    if p:
+                        out[uid] = p
+                return out
+            refs = [self.db.collection(COLLECTION_NAME).document(uid) for uid in user_ids]
+            try:
+                docs = self.db.get_all(*refs)
+            except (TypeError, AttributeError):
+                docs = [self.db.collection(COLLECTION_NAME).document(uid).get() for uid in user_ids]
+            out = {}
+            for doc in docs:
+                if doc.exists:
+                    d = doc.to_dict()
+                    d['user_id'] = doc.id
+                    out[doc.id] = d
+            return out
+        except Exception as e:
+            print(f"배치 프로필 조회 오류: {str(e)}")
+            return {}
     
     def update_profile(self, user_id, profile_data):
         """프로필 정보 업데이트"""
