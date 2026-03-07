@@ -334,7 +334,11 @@ def render_login():
                                 "grade": match.get("grade"), "gender": match.get("gender"), "mbti": match.get("mbti"), "name": match.get("name")
                             }
                             _invalidate_caches()
-                            st.session_state.page = "home"
+                            # 관리자이고 URL에 ?admin=1 있으면 바로 관리자 페이지로
+                            if _get_query_param("admin") == "1" and _is_admin(st.session_state.profile_data):
+                                st.session_state.page = "admin"
+                            else:
+                                st.session_state.page = "home"
                             st.success("로그인되었습니다!")
                             st.rerun()
                         else:
@@ -472,6 +476,22 @@ def _is_admin(profile_data):
     except Exception:
         return False
 
+def _get_query_param(key, default=None):
+    """URL 쿼리 파라미 읽기 (Streamlit 버전 호환)."""
+    try:
+        if hasattr(st, "query_params") and st.query_params is not None:
+            v = st.query_params.get(key)
+            return v if v is not None else default
+    except Exception:
+        pass
+    try:
+        q = st.experimental_get_query_params()
+        if key in q and q[key]:
+            return q[key][0] if isinstance(q[key], list) else q[key]
+    except Exception:
+        pass
+    return default
+
 def render_home():
     pd = st.session_state.profile_data
     if not pd:
@@ -488,6 +508,16 @@ def render_home():
             notification_count = len([m for m in matchings if m.get("receiver_id") == pd.get("user_id") and m.get("status") == "pending"])
         except Exception:
             pass
+    
+    # 관리자: 맨 위에 바로가기 배치 (접속 쉽게)
+    if _is_admin(pd):
+        if _get_query_param("admin") == "1":
+            st.session_state.page = "admin"
+            st.rerun()
+        if st.button("⚙️ 관리자 (신고 검토)", use_container_width=True, type="primary"):
+            st.session_state.page = "admin"
+            st.rerun()
+        st.markdown("---")
     
     # 메인 액션 카드
     st.markdown('<p class="hola-section-title">메뉴</p>', unsafe_allow_html=True)
@@ -513,11 +543,7 @@ def render_home():
             st.rerun()
     
     st.markdown("---")
-    # 관리자 메뉴: 관리자 이메일인 경우에만 표시
-    if _is_admin(pd):
-        if st.button("⚙️ 관리자 (신고 검토)", use_container_width=True):
-            st.session_state.page = "admin"
-            st.rerun()
+    # 관리자 메뉴는 상단에 이미 배치됨 (중복 제거)
     if st.button("로그아웃", use_container_width=True):
         st.session_state.profile_data = None
         st.session_state.page = "start"
