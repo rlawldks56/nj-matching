@@ -313,7 +313,7 @@ def render_login():
                 if not fb:
                     st.error("데이터베이스 연결이 없습니다.")
                 else:
-                    if fb.is_email_banned(email.strip()):
+                    if hasattr(fb, "is_email_banned") and fb.is_email_banned(email.strip()):
                         st.error("정지된 계정입니다. 이용이 제한됩니다.")
                     else:
                         users_dict = _get_cached_users()
@@ -401,7 +401,7 @@ def render_signup():
             st.error("이메일, 이름, 별명, 인스타 아이디를 모두 입력해주세요.")
         else:
             fb = firebase()
-            if fb and fb.is_email_banned(email.strip()):
+            if fb and hasattr(fb, "is_email_banned") and fb.is_email_banned(email.strip()):
                 st.error("해당 이메일은 이용이 정지된 계정입니다. 더 이상 가입할 수 없습니다.")
             elif not _is_allowed_email(email):
                 st.error("가입 가능한 이메일이 아닙니다. 학교 구글 계정(@h.jne.go.kr 등)을 사용해 주세요.")
@@ -457,6 +457,21 @@ def render_mbti():
         st.session_state.mbti_step += 1
         st.rerun()
 
+def _is_admin(profile_data):
+    """관리자 이메일 목록에 포함된 경우에만 True. config 없거나 비어 있으면 False."""
+    if not profile_data:
+        return False
+    try:
+        from config import ADMIN_EMAILS
+        if not ADMIN_EMAILS:
+            return False
+        email = (profile_data.get("email") or "").strip().lower()
+        if not email:
+            return False
+        return email in [e.strip().lower() for e in ADMIN_EMAILS]
+    except Exception:
+        return False
+
 def render_home():
     pd = st.session_state.profile_data
     if not pd:
@@ -498,16 +513,11 @@ def render_home():
             st.rerun()
     
     st.markdown("---")
-    # 관리자만 보이는 메뉴
-    try:
-        from config import ADMIN_EMAILS
-        current_email = (pd.get("email") or "").strip().lower()
-        if current_email and current_email in [e.strip().lower() for e in ADMIN_EMAILS]:
-            if st.button("⚙️ 관리자 (신고 검토)", use_container_width=True):
-                st.session_state.page = "admin"
-                st.rerun()
-    except Exception:
-        pass
+    # 관리자 메뉴: 관리자 이메일인 경우에만 표시
+    if _is_admin(pd):
+        if st.button("⚙️ 관리자 (신고 검토)", use_container_width=True):
+            st.session_state.page = "admin"
+            st.rerun()
     if st.button("로그아웃", use_container_width=True):
         st.session_state.profile_data = None
         st.session_state.page = "start"
@@ -604,9 +614,11 @@ def render_notifications():
     fb = firebase()
     render_hola_header("나에게 온 알림", "친구 요청을 확인하세요")
     
-    col1, col2 = st.columns([1, 4])
-    with col1:
-        if st.button("🔄 새로고침"):
+    # 새로고침: 상단 오른쪽에 배치
+    _, col_refresh = st.columns([4, 1])
+    with col_refresh:
+        if st.button("🔄 새로고침", use_container_width=True):
+            _invalidate_caches()
             st.rerun()
     
     if fb:
@@ -938,18 +950,11 @@ def render_admin():
         st.session_state.page = "start"
         st.rerun()
         return
-    try:
-        from config import ADMIN_EMAILS
-        current_email = (pd.get("email") or "").strip().lower()
-        if not current_email or current_email not in [e.strip().lower() for e in ADMIN_EMAILS]:
-            st.warning("관리자만 접근할 수 있습니다.")
-            if st.button("← 홈으로"):
-                st.session_state.page = "home"
-                st.rerun()
-            return
-    except Exception:
-        st.session_state.page = "home"
-        st.rerun()
+    if not _is_admin(pd):
+        st.warning("관리자만 접근할 수 있습니다.")
+        if st.button("← 홈으로"):
+            st.session_state.page = "home"
+            st.rerun()
         return
 
     fb = firebase()
