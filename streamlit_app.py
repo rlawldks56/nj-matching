@@ -245,8 +245,18 @@ def render_hola_header(title, subtitle=""):
     st.markdown(f'<div class="hola-header"><h1>{safe_title}</h1>{sub}</div>', unsafe_allow_html=True)
 
 def render_bottom_nav(current_page):
-    """하단 네비게이션 - 홈/찾기/알림/채팅/친구"""
+    """하단 네비게이션 - 홈/찾기/알림/채팅/친구 (알림 있으면 숫자 배지)"""
     st.markdown('<div class="nav-spacer"></div>', unsafe_allow_html=True)
+    # 미확인 알림 개수 (친구 요청 pending)
+    noti_count = 0
+    pd = st.session_state.get("profile_data")
+    if pd:
+        try:
+            matchings = _get_cached_matchings(pd.get("user_id"))
+            noti_count = len([m for m in matchings if m.get("receiver_id") == pd.get("user_id") and m.get("status") == "pending"])
+        except Exception:
+            pass
+    noti_label = f"💌 ({noti_count})" if noti_count > 0 else "💌"
     c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
         if st.button("💝", key="nav_home", use_container_width=True, type="primary" if current_page == "home" else "secondary"):
@@ -255,7 +265,7 @@ def render_bottom_nav(current_page):
         if st.button("🔍", key="nav_match", use_container_width=True, type="primary" if current_page == "matching" else "secondary"):
             st.session_state.page = "matching"; st.rerun()
     with c3:
-        if st.button("💌", key="nav_noti", use_container_width=True, type="primary" if current_page == "notifications" else "secondary"):
+        if st.button(noti_label, key="nav_noti", use_container_width=True, type="primary" if current_page == "notifications" else "secondary"):
             st.session_state.page = "notifications"; st.rerun()
     with c4:
         if st.button("💬", key="nav_chat", use_container_width=True, type="primary" if current_page == "chat_list" else "secondary"):
