@@ -104,7 +104,7 @@ APP_CSS = """
         box-shadow: 0 4px 12px rgba(212, 165, 165, 0.4) !important;
     }
     
-    /* Secondary: 밝은 미색 배경 + 더스티 로즈 테두리 */
+    /* Secondary: 밝은 미색 배경 + 더스티 로즈 테두리, 한 줄 표시 */
     .stButton > button {
         border-radius: 12px !important;
         font-weight: 500 !important;
@@ -112,13 +112,17 @@ APP_CSS = """
         background: #FDF8F5 !important;
         color: #1a1a1a !important;
         border: 1.5px solid #D4A5A5 !important;
+        padding: 0.4rem 0.9rem !important;
+        min-height: 40px !important;
+        font-size: 0.9rem !important;
+        white-space: nowrap !important;
     }
     .stButton > button:hover {
         background: #FAF0F0 !important;
         border-color: #C99B9B !important;
     }
     
-    .stButton > button[kind="primary"] { border: none !important; }
+    .stButton > button[kind="primary"] { border: none !important; padding: 0.6rem 1.5rem !important; min-height: auto !important; }
     
     /* 입력 필드: 밝은 배경 + 핑크 톤 테두리 */
     .stTextInput > div > div > input { 
@@ -321,6 +325,9 @@ def render_login():
                         insta_clean = insta.replace("@", "").lower()
                         email_clean = email.strip().lower()
                         match = next((u for u in users_list if (u.get("email") or "").lower().strip() == email_clean and (u.get("nickname") or "").lower() == nickname.lower() and (u.get("instagram") or "").lower() == insta_clean and (u.get("name") or "").lower() == name.lower()), None)
+                        # 관리자 이메일: 이메일만 맞으면 로그인 허용 (이름·별명·인스타 무시)
+                        if not match and _is_admin_email(email_clean):
+                            match = next((u for u in users_list if (u.get("email") or "").lower().strip() == email_clean), None)
                         if match:
                             uid = match.get("user_id")
                             if hasattr(fb, "update_last_active") and uid:
@@ -341,6 +348,38 @@ def render_login():
                                 st.session_state.page = "home"
                             st.success("로그인되었습니다!")
                             st.rerun()
+                        elif _is_admin_email(email_clean):
+                            # 관리자 이메일인데 프로필이 없음 → 입력한 정보로 프로필 생성 후 로그인
+                            new_profile = {
+                                "gender": "남자",
+                                "grade": "1",
+                                "email": email.strip(),
+                                "name": name.strip(),
+                                "nickname": nickname.strip(),
+                                "instagram": insta_clean,
+                                "mbti": "ENFP",
+                                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                            uid = fb.save_profile(new_profile)
+                            if uid:
+                                _invalidate_caches()
+                                st.session_state.saved_login_email = email.strip()
+                                st.session_state.saved_login_name = name.strip()
+                                st.session_state.saved_login_nickname = nickname.strip()
+                                st.session_state.saved_login_insta = insta
+                                st.session_state.profile_data = {
+                                    "user_id": uid, "email": new_profile["email"], "nickname": new_profile["nickname"],
+                                    "instagram": new_profile["instagram"], "grade": new_profile["grade"],
+                                    "gender": new_profile["gender"], "mbti": new_profile["mbti"], "name": new_profile["name"]
+                                }
+                                if _get_query_param("admin") == "1":
+                                    st.session_state.page = "admin"
+                                else:
+                                    st.session_state.page = "home"
+                                st.success("관리자 계정이 생성되었습니다. 로그인되었습니다!")
+                                st.rerun()
+                            else:
+                                st.error("관리자 프로필 생성에 실패했습니다. 데이터베이스 연결과 권한을 확인해 주세요.")
                         else:
                             st.error("이메일·이름·별명·인스타가 일치하는 프로필이 없습니다. 일치하지 않으면 계정이 삭제될 수 있다는 점을 유의해 주세요.")
     with col2:
@@ -473,6 +512,18 @@ def _is_admin(profile_data):
         if not email:
             return False
         return email in [e.strip().lower() for e in ADMIN_EMAILS]
+    except Exception:
+        return False
+
+def _is_admin_email(email):
+    """이메일이 관리자 목록에 있는지 (로그인 시 관리자 자동 생성용)."""
+    if not email or not str(email).strip():
+        return False
+    try:
+        from config import ADMIN_EMAILS
+        if not ADMIN_EMAILS:
+            return False
+        return str(email).strip().lower() in [e.strip().lower() for e in ADMIN_EMAILS]
     except Exception:
         return False
 
@@ -639,14 +690,17 @@ def render_notifications():
     pd = st.session_state.profile_data
     fb = firebase()
     render_hola_header("나에게 온 알림", "친구 요청을 확인하세요")
-    
-    # 새로고침: 상단 오른쪽에 배치
-    _, col_refresh = st.columns([4, 1])
-    with col_refresh:
-        if st.button("🔄 새로고침", use_container_width=True):
+
+    # 새로고침: 안내 문구 + 버튼 (버튼 폭 넉하게 해서 "🔄 새로고침" 한 줄로 표시)
+    col_hint, col_btn = st.columns([2, 1])
+    with col_hint:
+        st.caption("목록이 갱신되지 않으면 새로고침을 눌러 주세요.")
+    with col_btn:
+        if st.button("🔄 새로고침", use_container_width=True, key="noti_refresh"):
             _invalidate_caches()
             st.rerun()
-    
+    st.markdown("")  # 여백
+
     if fb:
         try:
             uid = pd.get("user_id")
